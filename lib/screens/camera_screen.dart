@@ -251,7 +251,6 @@ class _CameraScreenState extends State<CameraScreen>
       background: _selectedBg.assetPath.isEmpty ? null : _bgImage,
       isFrontCamera: widget.cameras[_cameraIndex].lensDirection ==
           CameraLensDirection.front,
-      sensorOrientation: widget.cameras[_cameraIndex].sensorOrientation,
     );
 
     // Apply lighting filter (tint overlay)
@@ -539,7 +538,6 @@ class _CameraScreenState extends State<CameraScreen>
               isFrontCamera:
                   widget.cameras[_cameraIndex].lensDirection ==
                       CameraLensDirection.front,
-              sensorOrientation: widget.cameras[_cameraIndex].sensorOrientation,
             ),
           ),
 

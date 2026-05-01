@@ -1,110 +1,104 @@
 import 'dart:async';
-import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:google_mlkit_selfie_segmentation/google_mlkit_selfie_segmentation.dart';
 
 /// Paints a composited frame: person from camera over a background image.
-/// Handles rotation for portrait (Shorts/TikTok) recording.
+/// Use this inside a [CustomPaint] widget to replace [CameraPreview]
+/// when you want real-time background replacement rendered on canvas.
+///
+/// Usage:
+/// ```dart
+/// CustomPaint(
+///   painter: CompositorPainter(
+///     cameraFrame: _currentUiImage,
+///     mask: _maskImage,        // pre-built via buildMaskImage()
+///     background: _bgImage,
+///     isFrontCamera: true,
+///   ),
+///   size: Size.infinite,
+/// )
+/// ```
 class CompositorPainter extends CustomPainter {
   final ui.Image? cameraFrame;
+
+  /// Pre-built grayscale-alpha mask (use [buildMaskImage] to create).
   final ui.Image? mask;
   final ui.Image? background;
   final bool isFrontCamera;
-  final int sensorOrientation; // Usually 90 or 270 on Android
 
   CompositorPainter({
     required this.cameraFrame,
     required this.mask,
     required this.background,
     this.isFrontCamera = true,
-    this.sensorOrientation = 0,
   });
 
   @override
   void paint(Canvas canvas, Size size) {
     if (cameraFrame == null) return;
 
-    final paint = Paint()..filterQuality = FilterQuality.medium;
     final dst = Rect.fromLTWH(0, 0, size.width, size.height);
 
-    // ── Step 1: Draw background (always fills the portrait size) ──────────
-    if (background != null) {
-      canvas.drawImageRect(
-        background!,
-        Rect.fromLTWH(0, 0, background!.width.toDouble(), background!.height.toDouble()),
-        dst,
-        paint,
-      );
-    } else {
-      // Black background if none selected
-      canvas.drawRect(dst, Paint()..color = Colors.black);
-    }
-
-    // ── Step 2: Draw camera frame + mask with rotation ────────────────────
-    canvas.save();
-    
-    // Apply mirroring for front camera (selfie mode)
+    // Mirror front camera horizontally (selfie mode)
     if (isFrontCamera) {
+      canvas.save();
       canvas.translate(size.width, 0);
       canvas.scale(-1, 1);
     }
 
-    // Apply rotation for portrait mode
-    // Most Android front cameras have sensorOrientation = 270.
-    // If we want a portrait (9:16) video from a landscape (16:9) frame:
-    if (sensorOrientation != 0) {
-      canvas.translate(size.width / 2, size.height / 2);
-      canvas.rotate(sensorOrientation * math.pi / 180);
-      
-      // If rotated 90 or 270, the drawing area is now swapped (height x width)
-      if (sensorOrientation % 180 != 0) {
-        canvas.translate(-size.height / 2, -size.width / 2);
-      } else {
-        canvas.translate(-size.width / 2, -size.height / 2);
-      }
-    }
-
-    // The 'drawRect' should fill the area correctly. 
-    // If we rotated, we are drawing a landscape frame into a landscape coordinate system
-    // that then gets mapped back to the portrait screen.
-    final drawRect = (sensorOrientation % 180 != 0) 
-        ? Rect.fromLTWH(0, 0, size.height, size.width) 
-        : dst;
-
-    if (mask == null) {
+    if (mask == null || background == null) {
+      // No segmentation/bg — just draw camera frame
       canvas.drawImageRect(
         cameraFrame!,
-        Rect.fromLTWH(0, 0, cameraFrame!.width.toDouble(), cameraFrame!.height.toDouble()),
-        drawRect,
-        paint,
+        Rect.fromLTWH(0, 0,
+            cameraFrame!.width.toDouble(), cameraFrame!.height.toDouble()),
+        dst,
+        Paint()..filterQuality = FilterQuality.medium,
       );
     } else {
-      canvas.saveLayer(drawRect, Paint());
-      
+      // ── Step 1: Draw background ──────────────────────────────────────────
       canvas.drawImageRect(
-        cameraFrame!,
-        Rect.fromLTWH(0, 0, cameraFrame!.width.toDouble(), cameraFrame!.height.toDouble()),
-        drawRect,
-        paint,
+        background!,
+        Rect.fromLTWH(0, 0,
+            background!.width.toDouble(), background!.height.toDouble()),
+        dst,
+        Paint()..filterQuality = FilterQuality.medium,
       );
 
+      // ── Step 2: Draw camera frame cut to person shape ────────────────────
+      // saveLayer creates an offscreen buffer for the blend operations
+      canvas.saveLayer(dst, Paint());
+
+      // Draw the full camera frame
+      canvas.drawImageRect(
+        cameraFrame!,
+        Rect.fromLTWH(0, 0,
+            cameraFrame!.width.toDouble(), cameraFrame!.height.toDouble()),
+        dst,
+        Paint()..filterQuality = FilterQuality.medium,
+      );
+
+      // Apply the mask with dstIn: keeps only pixels where mask is opaque (person)
       canvas.drawImageRect(
         mask!,
-        Rect.fromLTWH(0, 0, mask!.width.toDouble(), mask!.height.toDouble()),
-        drawRect,
+        Rect.fromLTWH(0, 0,
+            mask!.width.toDouble(), mask!.height.toDouble()),
+        dst,
         Paint()
           ..blendMode = BlendMode.dstIn
           ..filterQuality = FilterQuality.medium,
       );
-      
-      canvas.restore();
+
+      canvas.restore(); // merge composited person on top of bg
     }
 
-    canvas.restore();
+    if (isFrontCamera) canvas.restore();
   }
 
+  /// Convert ML Kit mask confidences → [ui.Image] (grayscale alpha mask).
+  /// Call this once per new mask in an async context, then pass to [CompositorPainter].
   static Future<ui.Image> buildMaskImage(SegmentationMask mask) async {
     final values = mask.confidences;
     final w = mask.width;
@@ -112,13 +106,14 @@ class CompositorPainter extends CustomPainter {
     final pixels = Uint8List(w * h * 4);
 
     for (int i = 0; i < values.length; i++) {
+      // Soften edges: use smoothstep-like ramp instead of hard 0/1
       final raw = values[i].clamp(0.0, 1.0);
       final alpha = (raw * 255).round().clamp(0, 255);
       final idx = i * 4;
-      pixels[idx]     = 255;
-      pixels[idx + 1] = 255;
-      pixels[idx + 2] = 255;
-      pixels[idx + 3] = alpha;
+      pixels[idx]     = 255; // R
+      pixels[idx + 1] = 255; // G
+      pixels[idx + 2] = 255; // B
+      pixels[idx + 3] = alpha; // A = person confidence
     }
 
     final completer = Completer<ui.Image>();
@@ -132,6 +127,5 @@ class CompositorPainter extends CustomPainter {
   bool shouldRepaint(CompositorPainter old) =>
       old.cameraFrame != cameraFrame ||
       old.mask != mask ||
-      old.background != background ||
-      old.sensorOrientation != sensorOrientation;
+      old.background != background;
 }
